@@ -281,6 +281,10 @@ The combined permission integer for these five permissions is
 `1099511655424`. It can be entered in an OAuth2 bot invitation as the
 `permissions` value.
 
+To ignore messages already handled by Discord AutoMod, also grant **Manage
+Server**. The combined permission integer with this permission is
+`1099511655456`.
+
 The bot does not require **Administrator**, **Ban Members**, or **Kick
 Members**. Granting Administrator is not recommended.
 
@@ -308,8 +312,9 @@ apply to image moderation, anti-raid protection, and spam message protection.
 ### Administrator permissions
 
 The person running `/setup moderation-channel`, `/setup paranoia`, or
-`/setup status` must have the **Manage Server** permission. The bot itself
-does not need Manage Server.
+`/setup status` must have the **Manage Server** permission. The bot only needs
+**Manage Server** if you want it to receive Discord AutoMod execution events
+and skip those messages.
 
 ### Gateway intent
 
@@ -318,6 +323,9 @@ In the
 the application, go to **Bot > Privileged Gateway Intents**, and enable
 **Message Content Intent**. Discord considers attachments part of message
 content; without this intent, the bot receives an empty attachment collection.
+The bot also subscribes to Discord AutoMod execution events and skips a message
+when AutoMod has already acted on it. Discord only sends those events to bots
+with **Manage Server**, so this exclusion is inactive without that permission.
 
 ## Installation
 

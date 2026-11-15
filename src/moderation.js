@@ -753,6 +753,7 @@ export function createMessageHandler({
   maliciousGuildIds = [],
   nsfwServerKeywords = NSFW_SERVER_KEYWORDS,
   analytics = null,
+  wasAutoModeratedMessage = () => false,
 }) {
   const raidTracker = new RaidTracker();
   const resolveInvite = createInviteResolver(client);
@@ -760,6 +761,10 @@ export function createMessageHandler({
     if (!message.inGuild() || message.webhookId) {
       return;
     }
+
+    // Let a matching Auto Moderation Action Execution event arrive first.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (wasAutoModeratedMessage(message.id)) return;
 
     const currentBotId = client.user?.id;
     if (currentBotId && message.author.id === currentBotId) {

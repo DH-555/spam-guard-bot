@@ -87,8 +87,37 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
+    GatewayIntentBits.AutoModerationExecution,
   ],
 });
+const autoModeratedMessageIds = new Map();
+const autoModerationMessageTtlMs = 60_000;
+let autoModerationEventsSinceCleanup = 0;
+
+function markAutoModeratedMessage(messageId) {
+  if (!messageId) return;
+
+  const now = Date.now();
+  autoModerationEventsSinceCleanup += 1;
+  if (autoModerationEventsSinceCleanup >= 256) {
+    for (const [id, expiresAt] of autoModeratedMessageIds) {
+      if (expiresAt <= now) autoModeratedMessageIds.delete(id);
+    }
+    autoModerationEventsSinceCleanup = 0;
+  }
+  autoModeratedMessageIds.set(messageId, now + autoModerationMessageTtlMs);
+}
+
+function wasAutoModeratedMessage(messageId) {
+  const expiresAt = autoModeratedMessageIds.get(messageId);
+  if (!expiresAt) return false;
+  if (expiresAt <= Date.now()) {
+    autoModeratedMessageIds.delete(messageId);
+    return false;
+  }
+  return true;
+}
+
 const handleMessage = createMessageHandler({
   client,
   config,
@@ -99,6 +128,7 @@ const handleMessage = createMessageHandler({
   maliciousGuildIds: MALICIOUS_GUILD_IDS,
   nsfwServerKeywords: NSFW_SERVER_KEYWORDS,
   analytics: analyticsStore,
+  wasAutoModeratedMessage,
 });
 const handleSetupCommand = createSetupCommandHandler({
   settingsStore,
@@ -147,6 +177,10 @@ client.on(Events.MessageUpdate, (_oldMessage, newMessage) => {
       error,
     );
   });
+});
+
+client.on(Events.AutoModerationActionExecution, (execution) => {
+  markAutoModeratedMessage(execution.messageId);
 });
 
 client.on(Events.InteractionCreate, (interaction) => {
