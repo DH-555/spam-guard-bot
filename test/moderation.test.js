@@ -2051,3 +2051,241 @@ test("uses the server timeout setting when timing out a user", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test("sends a compact moderation alert with all deleted images attached as spoilers", async () => {
+  const originalFetch = globalThis.fetch;
+  const imageBuffer1 = await createHorizontalGradient(32, 32, false);
+  const imageBuffer2 = await createHorizontalGradient(32, 32, true);
+  const events = [];
+  const moderationMessages = [];
+  globalThis.fetch = async (url) => {
+    events.push(`fetch:${url}`);
+    return createImageFetchResponse(
+      url.includes("second") ? imageBuffer2 : imageBuffer1,
+    );
+  };
+
+  try {
+    const message = {
+      id: "msg-compact-1",
+      guildId: "guild-1",
+      channelId: "channel-1",
+      content: "",
+      author: {
+        id: "user-1",
+        tag: "scammer#0001",
+        bot: false,
+        displayAvatarURL: () => "https://example.com/avatar.png",
+        toString: () => "<@user-1>",
+      },
+      channel: {
+        isTextBased: () => true,
+        isSendable: () => true,
+        send: async () => {},
+        toString: () => "<#channel-1>",
+      },
+      guild: {
+        preferredLocale: "es-ES",
+        ownerId: "owner-1",
+      },
+      attachments: new Map([
+        [
+          "attachment-1",
+          {
+            id: "attachment-1",
+            name: "proof.png",
+            contentType: "image/png",
+            size: imageBuffer1.length,
+            url: imageUrl("proof"),
+          },
+        ],
+        [
+          "attachment-2",
+          {
+            id: "attachment-2",
+            name: "SPOILER_second.png",
+            contentType: "image/png",
+            size: imageBuffer2.length,
+            url: imageUrl("second"),
+          },
+        ],
+      ]),
+      embeds: [],
+      messageSnapshots: new Map(),
+      member: {
+        moderatable: true,
+        permissions: { has: () => false },
+        timeout: async () => {
+          events.push("timeout");
+        },
+      },
+      delete: async () => {
+        events.push("delete");
+      },
+      webhookId: null,
+      inGuild: () => true,
+    };
+
+    const handleMessage = createMessageHandler({
+      client: {
+        channels: {
+          fetch: async () => ({
+            isTextBased: () => true,
+            isSendable: () => true,
+            send: async (payload) => {
+              moderationMessages.push(payload);
+            },
+          }),
+        },
+      },
+      config: {
+        maxImageBytes: 4096,
+        maxImagePixels: 16_000_000,
+        imageDownloadTimeoutMs: 1000,
+        timeoutMs: 60_000,
+      },
+      ocrService: {
+        singlePass: true,
+        recognize: async () => "Withdrawal\nSucceeded",
+      },
+      settingsStore: {
+        getModerationChannelId: () => "moderation-channel",
+        getParanoiaLevel: () => "high",
+        getExcludedRoleIds: () => [],
+        getExcludedAdministrators: () => true,
+        getTimeoutMs: () => 15 * 60_000,
+      },
+    });
+
+    await handleMessage(message);
+
+    assert.equal(moderationMessages.length, 1);
+    const alert = moderationMessages[0];
+    assert.equal(alert.content, undefined);
+
+    const embedData = alert.embeds[0].data;
+    assert.match(embedData.author.name, /Se bloqueó una imagen sospechosa/);
+    assert.match(embedData.author.name, /scammer#0001/);
+    assert.equal(embedData.author.icon_url, "https://example.com/avatar.png");
+    assert.equal(embedData.thumbnail, undefined);
+    assert.match(embedData.description, /<@user-1>/);
+    assert.match(embedData.description, /<#channel-1>/);
+    assert.match(embedData.description, /proof\.png \(\+1\)/);
+    assert.match(embedData.description, /Borrado: Sí/);
+    assert.match(embedData.description, /Timeout \(15 min\): Sí/);
+    assert.equal(embedData.fields.length, 1);
+    assert.equal(embedData.fields[0].name, "Texto reconocido por OCR");
+    assert.match(embedData.fields[0].value, /Withdrawal/);
+    assert.equal(embedData.footer.text, "ID: msg-compact-1");
+
+    assert.equal(alert.files.length, 2);
+    assert.equal(alert.files[0].name, "SPOILER_proof.png");
+    assert.ok(Buffer.isBuffer(alert.files[0].attachment));
+    assert.equal(alert.files[1].name, "SPOILER_second.png");
+    assert.ok(Buffer.isBuffer(alert.files[1].attachment));
+
+    // All deleted images must be fetched before the message is deleted.
+    assert.ok(events.indexOf(`fetch:${imageUrl("second")}`) < events.indexOf("delete"));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("retries sending the moderation alert without files if attaching images fails", async () => {
+  const originalFetch = globalThis.fetch;
+  const imageBuffer = await createHorizontalGradient(32, 32);
+  const attempts = [];
+  globalThis.fetch = async () => createImageFetchResponse(imageBuffer);
+
+  try {
+    const message = {
+      id: "msg-fallback-files",
+      guildId: "guild-1",
+      channelId: "channel-1",
+      content: "",
+      author: {
+        id: "user-1",
+        tag: "scammer#0001",
+        bot: false,
+        displayAvatarURL: () => "https://example.com/avatar.png",
+        toString: () => "<@user-1>",
+      },
+      channel: {
+        isTextBased: () => true,
+        isSendable: () => true,
+        send: async () => {},
+        toString: () => "<#channel-1>",
+      },
+      guild: {
+        preferredLocale: "en-US",
+        ownerId: "owner-1",
+      },
+      attachments: new Map([
+        [
+          "attachment-1",
+          {
+            id: "attachment-1",
+            name: "proof.png",
+            contentType: "image/png",
+            size: imageBuffer.length,
+            url: imageUrl("proof"),
+          },
+        ],
+      ]),
+      embeds: [],
+      messageSnapshots: new Map(),
+      member: {
+        moderatable: true,
+        permissions: { has: () => false },
+        timeout: async () => {},
+      },
+      delete: async () => {},
+      webhookId: null,
+      inGuild: () => true,
+    };
+
+    const handleMessage = createMessageHandler({
+      client: {
+        channels: {
+          fetch: async () => ({
+            isTextBased: () => true,
+            isSendable: () => true,
+            send: async (payload) => {
+              attempts.push(payload);
+              if (payload.files?.length) {
+                throw new Error("Missing Permissions: AttachFiles");
+              }
+            },
+          }),
+        },
+      },
+      config: {
+        maxImageBytes: 4096,
+        maxImagePixels: 16_000_000,
+        imageDownloadTimeoutMs: 1000,
+        timeoutMs: 60_000,
+      },
+      ocrService: {
+        singlePass: true,
+        recognize: async () => "Withdrawal\nSucceeded",
+      },
+      settingsStore: {
+        getModerationChannelId: () => "moderation-channel",
+        getParanoiaLevel: () => "high",
+        getExcludedRoleIds: () => [],
+        getExcludedAdministrators: () => true,
+        getTimeoutMs: () => null,
+      },
+    });
+
+    await handleMessage(message);
+
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].files.length, 1);
+    assert.equal(attempts[0].files[0].name, "SPOILER_proof.png");
+    assert.equal(attempts[1].files, undefined);
+    assert.equal(attempts[1].embeds.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

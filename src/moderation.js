@@ -29,8 +29,115 @@ import { ANALYTICS_DETECTION_TYPES } from "./analytics.js";
 const REASON =
   "Image detected by moderation rules.";
 const RECENT_THREAD_WINDOW_MS = 10 * 60_000;
+const MAX_ALERT_ATTACHMENTS = 10;
+const IMAGE_EXTENSION_PATTERN = /\.(?:avif|bmp|gif|jpe?g|png|tiff?|webp)$/iu;
+
 function safeEmbedText(value, maxLength = 900) {
   return escapeDiscordMarkdown(truncateText(value, maxLength), maxLength);
+}
+
+function extractFileNameFromUrl(url) {
+  if (typeof url !== "string" || !url) return "";
+
+  try {
+    const pathname = new URL(url).pathname;
+    const segment = pathname.split("/").filter(Boolean).pop() ?? "";
+    return decodeURIComponent(segment);
+  } catch {
+    return "";
+  }
+}
+
+function buildSpoilerAttachmentName(source, index, usedNames) {
+  const rawLabel = typeof source?.label === "string"
+    ? source.label.replace(/^Forwarded:\s*/iu, "").trim()
+    : "";
+  const isUrlLabel = /^https?:\/\//iu.test(rawLabel);
+  const candidate = isUrlLabel
+    ? extractFileNameFromUrl(rawLabel) || extractFileNameFromUrl(source?.url)
+    : rawLabel.split(/[\\/]/u).pop() ?? "";
+
+  const withoutSpoiler = candidate.replace(/^(?:SPOILER_)+/iu, "");
+  const extensionMatch = IMAGE_EXTENSION_PATTERN.exec(withoutSpoiler);
+  let extension = extensionMatch ? extensionMatch[0].toLowerCase() : "";
+  const baseName = extensionMatch
+    ? withoutSpoiler.slice(0, -extensionMatch[0].length)
+    : withoutSpoiler;
+
+  if (!extension) {
+    const urlFileName = extractFileNameFromUrl(source?.url);
+    const urlExtMatch = IMAGE_EXTENSION_PATTERN.exec(urlFileName);
+    extension = urlExtMatch ? urlExtMatch[0].toLowerCase() : ".png";
+  }
+
+  const sanitizedBase = baseName
+    .replace(/[^a-zA-Z0-9._-]+/gu, "_")
+    .replace(/^[_.-]+|[_.-]+$/gu, "")
+    .slice(0, 64) || `image-${index + 1}`;
+
+  let fileName = `SPOILER_${sanitizedBase}${extension}`;
+  let suffix = 2;
+  while (usedNames.has(fileName.toLowerCase())) {
+    fileName = `SPOILER_${sanitizedBase}-${suffix}${extension}`;
+    suffix += 1;
+  }
+
+  usedNames.add(fileName.toLowerCase());
+  return fileName;
+}
+
+async function collectDeletedImageFiles(imageSources, downloadedImages, config) {
+  const files = [];
+  const usedNames = new Set();
+  const sources = (imageSources ?? []).slice(0, MAX_ALERT_ATTACHMENTS);
+
+  for (const [index, source] of sources.entries()) {
+    let buffer = downloadedImages?.get?.(source.url) ?? null;
+
+    if (!buffer) {
+      if (source.size !== null && source.size > config.maxImageBytes) {
+        continue;
+      }
+
+      try {
+        buffer = await downloadImage(
+          source.url,
+          config.maxImageBytes,
+          config.imageDownloadTimeoutMs,
+        );
+      } catch (error) {
+        console.warn(
+          `[Moderation] Could not download deleted image ${sanitizeLogText(source.label)} for alert attachment:`,
+          error,
+        );
+        continue;
+      }
+    }
+
+    files.push({
+      attachment: buffer,
+      name: buildSpoilerAttachmentName(source, index, usedNames),
+    });
+  }
+
+  return files;
+}
+
+async function sendChannelPayload(channel, payload) {
+  try {
+    await channel.send(payload);
+  } catch (error) {
+    if (!payload.files?.length) {
+      throw error;
+    }
+
+    console.warn(
+      "[Moderation] Could not attach deleted images to the moderation alert, retrying without files:",
+      error,
+    );
+    const { files: _omitted, ...fallbackPayload } = payload;
+    await channel.send(fallbackPayload);
+  }
 }
 
 function resultLabel(result, locale) {
@@ -90,6 +197,7 @@ async function findMatchingImage(
   } = {},
 ) {
   const imageSources = getMessageImageSources(message);
+  const downloadedImages = new Map();
   const hasEasterEggMatcher =
     easterEggMatcher && easterEggMatcher.references?.length > 0;
   const shouldCheckMaliciousInvites =
@@ -115,6 +223,7 @@ async function findMatchingImage(
         config.maxImageBytes,
         config.imageDownloadTimeoutMs,
       );
+      downloadedImages.set(source.url, image);
       await assertSafeImageDimensions(image, config.maxImagePixels);
       const downloadMs = performance.now() - downloadStartedAt;
 
@@ -200,6 +309,8 @@ async function findMatchingImage(
           visualMatch,
           ocrAttempted,
           text: ocrText,
+          imageSources,
+          downloadedImages,
         };
       }
 
@@ -218,6 +329,8 @@ async function findMatchingImage(
               ocrReasons: imageLinkMatch.kind === "maliciousServerInvite"
                 ? [OCR_DETECTION_REASONS.MALICIOUS_SERVER]
                 : [],
+              imageSources,
+              downloadedImages,
             };
           }
         }
@@ -239,6 +352,8 @@ async function findMatchingImage(
               kind: "ocr",
               text: lowText,
               ocrReasons: findOcrDetectionReasons(lowText, paranoiaLevel),
+              imageSources,
+              downloadedImages,
             };
           }
         } else {
@@ -263,6 +378,8 @@ async function findMatchingImage(
               ocrReasons: imageLinkMatch.kind === "maliciousServerInvite"
                 ? [OCR_DETECTION_REASONS.MALICIOUS_SERVER]
                 : [],
+              imageSources,
+              downloadedImages,
             };
           }
 
@@ -272,6 +389,8 @@ async function findMatchingImage(
               kind: "ocr",
               text: ocrText,
               ocrReasons: findOcrDetectionReasons(ocrText, paranoiaLevel),
+              imageSources,
+              downloadedImages,
             };
           }
         }
@@ -294,6 +413,7 @@ async function sendModerationAlert(
   timeoutResult,
   locale,
   sendFeedback = true,
+  files = [],
 ) {
   const channel = await client.channels.fetch(moderationChannelId);
 
@@ -316,60 +436,42 @@ async function sendModerationAlert(
       : match.kind === "easterEgg"
         ? t(locale, "moderation", "easterEggMatch")
       : ocrDetectionMethod(locale, match.ocrReasons);
+  const extraImagesCount = Math.max(0, (match.imageSources?.length ?? 1) - 1);
+  const imageLabel = extraImagesCount > 0
+    ? `${safeEmbedText(match.source.label, 128)} (+${extraImagesCount})`
+    : safeEmbedText(match.source.label, 128);
+  const recognizedTextValue =
+    match.kind === "visual" && !match.ocrAttempted
+      ? t(locale, "moderation", "ocrSkipped")
+      : safeEmbedText(match.text, 500) || t(locale, "moderation", "emptyText");
+
   const embed = new EmbedBuilder()
     .setColor(0xed4245)
-    .setTitle(t(locale, "moderation", "alertTitle"))
-    .addFields(
-      {
-        name: t(locale, "moderation", "user"),
-        value: `${message.author} (\`${message.author.id}\`)`,
-      },
-      {
-        name: t(locale, "moderation", "channel"),
-        value: `${message.channel} (\`${message.channelId}\`)`,
-      },
-      {
-        name: t(locale, "moderation", "message"),
-        value: `\`${message.id}\``,
-        inline: true,
-      },
-      {
-        name: t(locale, "moderation", "imageSource"),
-        value: safeEmbedText(match.source.label, 1024),
-        inline: true,
-      },
-      {
-        name: t(locale, "moderation", "detectionMethod"),
-        value: detectionMethod,
-      },
-      {
-        name: t(locale, "moderation", "timeout", timeoutMinutes),
-        value: resultLabel(timeoutResult, locale),
-        inline: true,
-      },
-      {
-        name: t(locale, "moderation", "messageDeleted"),
-        value: resultLabel(deleteResult, locale),
-        inline: true,
-      },
-      {
-        name: t(locale, "moderation", "recognizedText"),
-        value:
-          match.kind === "visual" && !match.ocrAttempted
-            ? t(locale, "moderation", "ocrSkipped")
-            : safeEmbedText(match.text) || t(locale, "moderation", "emptyText"),
-      },
+    .setAuthor({
+      name: `${t(locale, "moderation", "alertTitle")} • ${sanitizeLogText(message.author.tag, 64)}`,
+      iconURL: message.author.displayAvatarURL(),
+    })
+    .setDescription(
+      [
+        `**${t(locale, "moderation", "user")}:** ${message.author} (\`${message.author.id}\`) • **${t(locale, "moderation", "channel")}:** ${message.channel}`,
+        `**${t(locale, "moderation", "detectionShort")}:** ${detectionMethod} • **${t(locale, "moderation", "imageShort")}:** ${imageLabel}`,
+        `**${t(locale, "moderation", "actions")}:** ${t(locale, "moderation", "deletedShort")}: ${resultLabel(deleteResult, locale)} • ${t(locale, "moderation", "timeoutShort", timeoutMinutes)}: ${resultLabel(timeoutResult, locale)}`,
+      ].join("\n"),
     )
-    .setThumbnail(message.author.displayAvatarURL())
+    .addFields({
+      name: t(locale, "moderation", "recognizedText"),
+      value: recognizedTextValue,
+    })
+    .setFooter({ text: `ID: ${message.id}` })
     .setTimestamp();
 
   const feedback = sendFeedback && match.kind === "ocr"
     ? createDetectionFeedback(match, message)
     : null;
 
-  await channel.send({
-    content: t(locale, "moderation", "alertContent", safeEmbedText(message.author.tag, 128)),
+  await sendChannelPayload(channel, {
     embeds: [embed],
+    ...(files.length > 0 ? { files } : {}),
     ...(feedback ? { components: feedback.components } : {}),
     allowedMentions: { parse: [] },
   });
@@ -415,7 +517,7 @@ async function sendEasterEggReply(message, locale) {
   });
 }
 
-async function sendSpamAlert(client, message, spamMessage, timeoutResult, deleteResult, timeoutMs, moderationChannelId, locale, feedbackMatch = null, sendFeedback = true) {
+async function sendSpamAlert(client, message, spamMessage, timeoutResult, deleteResult, timeoutMs, moderationChannelId, locale, feedbackMatch = null, sendFeedback = true, files = []) {
   if (!moderationChannelId) {
     await sendFallbackNotice(message, locale);
     return;
@@ -429,7 +531,7 @@ async function sendSpamAlert(client, message, spamMessage, timeoutResult, delete
   const feedback = sendFeedback && feedbackMatch
     ? createDetectionFeedback(feedbackMatch, message)
     : null;
-  await channel.send({
+  await sendChannelPayload(channel, {
     content: t(locale, "moderation", "spamAlertContent", safeEmbedText(message.author.tag, 128)),
     embeds: [new EmbedBuilder().setColor(0xed4245).setTitle(t(locale, "moderation", "spamAlertTitle"))
       .addFields(
@@ -439,6 +541,7 @@ async function sendSpamAlert(client, message, spamMessage, timeoutResult, delete
         { name: t(locale, "moderation", "timeout", Math.round(timeoutMs / 60_000)), value: resultLabel(timeoutResult, locale), inline: true },
         { name: t(locale, "moderation", "messageDeleted"), value: resultLabel(deleteResult, locale), inline: true },
       ).setTimestamp()],
+    ...(files.length > 0 ? { files } : {}),
     ...(feedback ? { components: feedback.components } : {}),
     allowedMentions: { parse: [] },
   });
@@ -455,6 +558,7 @@ async function sendMaliciousServerAlert(
   locale,
   recognizedText = null,
   detectionMethod = null,
+  files = [],
 ) {
   if (!moderationChannelId) {
     await sendFallbackNotice(message, locale);
@@ -466,7 +570,7 @@ async function sendMaliciousServerAlert(
     throw new Error("The configured moderation channel is unavailable or cannot receive messages.");
   }
 
-  await channel.send({
+  await sendChannelPayload(channel, {
     content: t(locale, "moderation", "maliciousServerAlertContent", safeEmbedText(message.author.tag, 128)),
     embeds: [new EmbedBuilder().setColor(0xed4245).setTitle(t(locale, "moderation", "maliciousServerAlertTitle"))
       .addFields(
@@ -493,6 +597,7 @@ async function sendMaliciousServerAlert(
           : []),
       )
       .setTimestamp()],
+    ...(files.length > 0 ? { files } : {}),
     allowedMentions: { parse: [] },
   });
 }
@@ -507,6 +612,7 @@ async function sendNsfwServerAlert(
   moderationChannelId,
   locale,
   recognizedText = null,
+  files = [],
 ) {
   if (!moderationChannelId) {
     await sendFallbackNotice(message, locale);
@@ -518,7 +624,7 @@ async function sendNsfwServerAlert(
     throw new Error("The configured moderation channel is unavailable or cannot receive messages.");
   }
 
-  await channel.send({
+  await sendChannelPayload(channel, {
     content: t(locale, "moderation", "nsfwServerAlertContent", safeEmbedText(message.author.tag, 128)),
     embeds: [new EmbedBuilder().setColor(0xed4245).setTitle(t(locale, "moderation", "nsfwServerAlertTitle"))
       .addFields(
@@ -549,6 +655,7 @@ async function sendNsfwServerAlert(
           : []),
       )
       .setTimestamp()],
+    ...(files.length > 0 ? { files } : {}),
     allowedMentions: { parse: [] },
   });
 }
@@ -993,6 +1100,14 @@ export function createMessageHandler({
       return;
     }
 
+    const deletedImageFiles = moderationChannelId
+      ? await collectDeletedImageFiles(
+          match.imageSources ?? getMessageImageSources(message),
+          match.downloadedImages,
+          config,
+        )
+      : [];
+
     if (match.kind === "blockedLink") {
       recordAnalytics(analytics, "recordDetection", message.guildId, "blockedLink");
       const { timeoutResult, deleteResult } = await timeoutThenDeleteMessage(
@@ -1013,6 +1128,9 @@ export function createMessageHandler({
           timeoutMs,
           moderationChannelId,
           locale,
+          null,
+          true,
+          deletedImageFiles,
         );
       } catch (error) {
         console.error("[Blocked links] Could not send the image notification:", error);
@@ -1042,6 +1160,7 @@ export function createMessageHandler({
           locale,
           match.text,
           ocrDetectionMethod(locale, match.ocrReasons),
+          deletedImageFiles,
         );
       } catch (error) {
         console.error("[Malicious server protection] Could not send the notification:", error);
@@ -1070,6 +1189,7 @@ export function createMessageHandler({
           moderationChannelId,
           locale,
           match.text,
+          deletedImageFiles,
         );
       } catch (error) {
         console.error("[NSFW server protection] Could not send the image notification:", error);
@@ -1101,6 +1221,7 @@ export function createMessageHandler({
           timeoutResult,
           locale,
           config.sendFeedback !== false,
+          deletedImageFiles,
         );
       } else {
         await sendFallbackNotice(message, locale);

@@ -252,7 +252,7 @@ convert into an image embed is not downloaded automatically.
 
 ## Requirements
 
-- Node.js 20 or newer.
+- Node.js 26 or newer.
 
 ## Discord permissions
 
@@ -366,7 +366,7 @@ Run `pnpm build:easter-egg-photos` to regenerate
 
 ## Docker
 
-The included image uses `node:22-alpine`, installs production dependencies
+The included image uses `node:26-bookworm-slim`, installs production dependencies
 only, and runs the bot as the non-root `node` user.
 
 Create the environment file before starting the container:
