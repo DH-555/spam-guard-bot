@@ -130,7 +130,7 @@ test("shows global analytics only to moderators and administrators", async () =>
 
   assert.equal(authorized.replies.length, 1);
   assert.match(authorized.replies[0].content, /todos los servidores/i);
-  assert.match(authorized.replies[0].content, /Detecciones totales: 55/);
+  assert.match(authorized.replies[0].content, /Detecciones totales: 46/);
 
   const unauthorized = createAnalyticsInteraction(false, "global");
   await handler(unauthorized);

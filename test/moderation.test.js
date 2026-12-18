@@ -535,79 +535,92 @@ test("deletes a forwarded image hash match without running OCR", async () => {
 });
 
 test("detects a malicious image sent in a recently created author-owned thread and deletes the thread", async () => {
-  const events = [];
-  const now = Date.now();
-  const user = {
-    id: "thread-image-user",
-    tag: "thread-image-user#0001",
-    bot: false,
-    displayAvatarURL: () => "https://example.com/avatar.png",
-    toString: () => "<@thread-image-user>",
-  };
-  const thread = {
-    id: "thread-image-1",
-    ownerId: user.id,
-    createdTimestamp: now - 1_000,
-    isThread: () => true,
-    isTextBased: () => true,
-    isSendable: () => true,
-    messages: {
-      fetch: async () => new Map([
-        ["earlier-message", {}],
-        ["thread-image-message", message],
+  const originalFetch = globalThis.fetch;
+  const imageBuffer = await createHorizontalGradient(32, 32);
+  globalThis.fetch = async () => createImageFetchResponse(imageBuffer);
+
+  try {
+    const events = [];
+    const now = Date.now();
+    const user = {
+      id: "thread-image-user",
+      tag: "thread-image-user#0001",
+      bot: false,
+      displayAvatarURL: () => "https://example.com/avatar.png",
+      toString: () => "<@thread-image-user>",
+    };
+    const thread = {
+      id: "thread-image-1",
+      ownerId: user.id,
+      createdTimestamp: now - 1_000,
+      isThread: () => true,
+      isTextBased: () => true,
+      isSendable: () => true,
+      messages: {
+        fetch: async () => new Map([
+          ["earlier-message", {}],
+          ["thread-image-message", message],
+        ]),
+      },
+      delete: async () => events.push("thread-delete"),
+      send: async () => {},
+    };
+    const message = {
+      id: "thread-image-message",
+      guildId: "guild-1",
+      channelId: thread.id,
+      createdTimestamp: now,
+      content: "",
+      author: user,
+      channel: thread,
+      guild: { preferredLocale: "en-US", ownerId: "owner-1" },
+      attachments: new Map([
+        ["scam-image", {
+          id: "scam-image",
+          name: "scam.png",
+          contentType: "image/png",
+          size: imageBuffer.length,
+          url: imageUrl("scam"),
+        }],
       ]),
-    },
-    delete: async () => events.push("thread-delete"),
-    send: async () => {},
-  };
-  const message = {
-    id: "thread-image-message",
-    guildId: "guild-1",
-    channelId: thread.id,
-    createdTimestamp: now,
-    content: "",
-    author: user,
-    channel: thread,
-    guild: { preferredLocale: "en-US", ownerId: "owner-1" },
-    attachments: new Map([
-      ["scam-image", {
-        id: "scam-image",
-        name: "scam.png",
-        contentType: "image/png",
-        size: 100,
-        url: "https://cdn.discordapp.com/attachments/740463504602955806/1540534318554677288/scam.png",
-      }],
-    ]),
-    embeds: [],
-    messageSnapshots: new Map(),
-    member: {
-      moderatable: true,
-      permissions: { has: () => false },
-      timeout: async () => events.push("timeout"),
-    },
-    delete: async () => events.push("message-delete"),
-    webhookId: null,
-    inGuild: () => true,
-  };
+      embeds: [],
+      messageSnapshots: new Map(),
+      member: {
+        moderatable: true,
+        permissions: { has: () => false },
+        timeout: async () => events.push("timeout"),
+      },
+      delete: async () => events.push("message-delete"),
+      webhookId: null,
+      inGuild: () => true,
+    };
 
-  const handleMessage = createMessageHandler({
-    client: {},
-    config: { timeoutMs: 60_000 },
-    ocrService: { recognize: async () => "" },
-    settingsStore: {
-      getModerationChannelId: () => null,
-      getParanoiaLevel: () => "high",
-      getExcludedRoleIds: () => [],
-      getExcludedAdministrators: () => true,
-      getTimeoutMs: () => null,
-      getRaidProtection: () => ({ enabled: false }),
-      getSpamProtection: () => ({ enabled: false }),
-    },
-  });
+    const handleMessage = createMessageHandler({
+      client: {},
+      config: {
+        maxImageBytes: 1024,
+        maxImagePixels: 16_000_000,
+        imageDownloadTimeoutMs: 1000,
+        timeoutMs: 60_000,
+      },
+      ocrService: { recognize: async () => "Withdrawal\nSucceeded" },
+      settingsStore: {
+        getModerationChannelId: () => null,
+        getParanoiaLevel: () => "high",
+        getExcludedRoleIds: () => [],
+        getExcludedAdministrators: () => true,
+        getTimeoutMs: () => null,
+        getRaidProtection: () => ({ enabled: false }),
+        getSpamProtection: () => ({ enabled: false }),
+      },
+    });
 
-  await handleMessage(message);
+    await handleMessage(message);
 
-  assert.deepEqual(events, ["timeout", "message-delete", "thread-delete"]);
+    assert.deepEqual(events, ["timeout", "message-delete", "thread-delete"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("anti-raid deletes a message starter and the thread it created", async () => {
